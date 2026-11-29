@@ -1,0 +1,4 @@
+DSView v1.3.2
+03131dd261f08f84262c0172fd051b16cc3bb586
+2024-05-10T20:47:23-07:00
+add support of new hardware models

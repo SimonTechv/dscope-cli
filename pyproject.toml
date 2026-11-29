@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dscope-u2p20"
+version = "0.1"
+description = "Python API and CLI for the DreamSourceLab DSCope U2P20 and U3P100 oscilloscopes"
+readme = "README.md"
+requires-python = ">=3.9"
+
+[tool.setuptools]
+packages = ["dscope"]
