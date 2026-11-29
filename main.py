@@ -6,7 +6,8 @@ import tempfile
 from pathlib import Path
 from statistics import mean
 
-from dscope.waveform import adc_to_millivolts, nominal_mv_per_code
+from dscope.models import _positive_finite, _same_range
+from dscope.waveform import _U2P20_ADC_SPAN, adc_to_millivolts, nominal_mv_per_code
 
 
 def read_capture(path, yaml):
@@ -15,8 +16,12 @@ def read_capture(path, yaml):
 
     if not isinstance(capture, dict) or not isinstance(capture.get("samples_adc"), dict):
         raise ValueError(f"{path}: expected a dscope YAML capture with samples_adc")
-    if type(capture.get("mv_div")) is not int or capture["mv_div"] <= 0:
-        raise ValueError(f"{path}: expected a positive integer mv_div")
+    _positive_finite(capture.get("mv_div"), f"{path}: mv_div")
+    if "probe_factor" in capture:
+        _positive_finite(capture["probe_factor"], f"{path}: probe_factor")
+    adc_span = capture.get("adc_span", _U2P20_ADC_SPAN)
+    if type(adc_span) is not int or not 1 <= adc_span <= 255:
+        raise ValueError(f"{path}: expected adc_span in the range 1 to 255")
 
     channels = capture["samples_adc"]
     if not channels:
@@ -30,8 +35,13 @@ def read_capture(path, yaml):
 
 
 def zero_codes_from_capture(capture, shorted):
-    for setting in ("mv_div", "coupling"):
-        if capture.get(setting) != shorted.get(setting):
+    capture_input_range = capture["mv_div"] / capture.get("probe_factor", 1)
+    shorted_input_range = shorted["mv_div"] / shorted.get("probe_factor", 1)
+    if not _same_range(capture_input_range, shorted_input_range):
+        raise ValueError("The shorted-input capture must use the same hardware range")
+    for setting in ("coupling", "adc_span"):
+        default = _U2P20_ADC_SPAN if setting == "adc_span" else None
+        if capture.get(setting, default) != shorted.get(setting, default):
             raise ValueError(f"The shorted-input capture must use the same {setting}")
 
     zero_samples = shorted["samples_adc"]
@@ -73,8 +83,8 @@ def main():
     zero = parser.add_mutually_exclusive_group(required=True)
     zero.add_argument("--zero", type=Path, help="YAML capture with the inputs shorted to ground")
     zero.add_argument("--zero-adc", type=float, help="Known ADC code for 0 V, shared by all channels")
-    scale = parser.add_mutually_exclusive_group(required=True)
-    scale.add_argument("--probe-factor", type=float, help="Probe attenuation, e.g. 1 or 10")
+    scale = parser.add_mutually_exclusive_group()
+    scale.add_argument("--probe-factor", type=float, help="Probe attenuation (defaults to the value in the capture)")
     scale.add_argument("--mv-per-code", type=float, help="Measured mV per ADC code at the probe tip")
     args = parser.parse_args()
 
@@ -101,9 +111,18 @@ def main():
         else:
             zero_adc = zero_codes_from_capture(capture, read_capture(args.zero, yaml))
 
+        saved_factor = capture.get("probe_factor")
+        probe_factor = args.probe_factor if args.probe_factor is not None else saved_factor
+        if probe_factor is not None and probe_factor != saved_factor:
+            capture["mv_div"] = capture["mv_div"] / (saved_factor or 1) * probe_factor
+            capture["probe_factor"] = probe_factor
         mv_per_code = args.mv_per_code
         if mv_per_code is None:
-            mv_per_code = nominal_mv_per_code(capture["mv_div"], args.probe_factor)
+            if probe_factor is None:
+                raise ValueError("Supply --probe-factor or --mv-per-code for an older capture")
+            mv_per_code = nominal_mv_per_code(capture["mv_div"], adc_span=capture.get("adc_span", _U2P20_ADC_SPAN))
+        elif probe_factor is None:
+            del capture["mv_div"]  # The old hardware range cannot identify the probe-tip scale.
 
         result = convert_capture(capture, zero_adc, mv_per_code)
         write_yaml(output, result, yaml)

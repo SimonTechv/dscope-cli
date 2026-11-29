@@ -7,8 +7,9 @@ from threading import Lock
 from typing import Iterable, Optional, Union
 
 from .calibration import Calibration
-from .models import MODEL_NAMES
+from .models import MODEL_NAMES, _positive_finite
 from .native import Device, ScopeError, ScopeSession
+from .trigger import Trigger
 from .waveform import DEFAULT_SAMPLE_RATE_HZ, Waveform
 
 
@@ -20,22 +21,32 @@ class Scope:
 
     Pass library and resources explicitly when using the wheel outside the
     project bundle. Pass a Calibration or JSON path to use measured voltage
-    corrections for the matching device model and capture settings.
+    corrections for the matching device model and capture settings. Voltage
+    settings and readings refer to the probe tip. Supply the attenuation
+    with probe_factor or load it from the calibration.
     """
 
     def __init__(self, library: Optional[Union[str, Path]] = None,
                  resources: Optional[Union[str, Path]] = None, *,
                  calibration: Optional[Union[Calibration, str, Path]] = None,
-                 model: Optional[str] = None, quiet: bool = False):
+                 model: Optional[str] = None, quiet: bool = False,
+                 probe_factor: Optional[float] = None):
+        if probe_factor is not None:
+            _positive_finite(probe_factor, "Probe factor")
         if isinstance(calibration, (str, Path)):
-            calibration = Calibration.load(calibration)
+            calibration = Calibration.load(calibration, probe_factor=probe_factor)
         if calibration is not None and not isinstance(calibration, Calibration):
             raise TypeError("calibration must be a Calibration or a JSON file path")
         if model is not None and (not isinstance(model, str) or model.lower() not in MODEL_NAMES):
             raise ValueError(f"Choose model from {', '.join(MODEL_NAMES)}")
         if model is not None and calibration is not None and model.lower() != calibration.model:
             raise ValueError(f"Calibration for {MODEL_NAMES[calibration.model]} does not match model {model}")
+        if calibration is not None:
+            if probe_factor is not None:
+                calibration._check_probe_factor(probe_factor)
+            probe_factor = calibration.probe_factor
         self._calibration = calibration
+        self._probe_factor = 1 if probe_factor is None else probe_factor
         root = Path(__file__).resolve().parents[1]
         dll_name = "sigrok4dsl.dll" if sys.platform == "win32" else "libsigrok4dsl.so"
         library_path = Path(library) if library is not None else root / "native" / dll_name
@@ -89,18 +100,20 @@ class Scope:
             self._device = None
             self._session.open_device(selected)
             if self._calibration is not None:
-                from .capture import voltage_ranges
+                from .capture import _input_voltage_ranges
 
-                self._calibration.validate_ranges(voltage_ranges(self._session))
+                ranges = _input_voltage_ranges(self._session)
+                self._calibration.validate_ranges(value * self._probe_factor for value in ranges)
             self._device = selected
             return selected
 
-    def voltage_ranges(self) -> tuple[int, ...]:
-        """Read the active scope's supported input sensitivities in mV/div."""
-        from .capture import voltage_ranges
+    def voltage_ranges(self, *, probe_factor: Optional[float] = None) -> tuple[float, ...]:
+        """Return supported mV/div settings at the probe tip."""
+        from .capture import _input_voltage_ranges
 
+        factor = self._probe_factor if probe_factor is None else _positive_finite(probe_factor, "Probe factor")
         with self._lock:
-            return voltage_ranges(self._active_session())
+            return tuple(value * factor for value in _input_voltage_ranges(self._active_session()))
 
     def configure(self, *, device_mode: str = "dso", operation_mode: str = "normal") -> None:
         """Apply and verify the active device's modes."""
@@ -125,20 +138,23 @@ class Scope:
             self._active_session()
             return Calibration.from_frames(zero, reference, reference_mv=reference_mv, channel=channel)
 
-    def capture(self, *, channels: Iterable[int] = (0,), trigger_channel: Optional[int] = None,
+    def capture(self, *, channels: Iterable[int] = (0,), trigger: Optional[Trigger] = None,
+                trigger_channel: Optional[int] = None,
                 edge: str = "rising", level_adc: int = 128,
                 sample_rate_hz: int = DEFAULT_SAMPLE_RATE_HZ, samples: Optional[int] = None,
                 pretrigger_percent: int = 50, operation_mode: str = "normal", coupling: str = "dc",
-                mv_div: int = 1000, timeout: float = 5.0) -> Waveform:
-        """Read one buffered DSO waveform. Use trigger_channel=None for auto capture."""
+                mv_div: Optional[float] = None, timeout: float = 5.0,
+                probe_factor: Optional[float] = None) -> Waveform:
+        """Read one buffered frame. Specify mV/div and voltage thresholds at the probe tip."""
         from .capture import capture_waveform
 
         with self._lock:
             return capture_waveform(
-                self._active_session(), channels=channels, trigger_channel=trigger_channel,
+                self._active_session(), channels=channels, trigger=trigger, trigger_channel=trigger_channel,
                 edge=edge, level_adc=level_adc, sample_rate_hz=sample_rate_hz, samples=samples,
                 pretrigger_percent=pretrigger_percent, operation_mode=operation_mode,
                 coupling=coupling, mv_div=mv_div, timeout=timeout, calibration=self._calibration,
+                probe_factor=self._probe_factor if probe_factor is None else probe_factor,
             )
 
     def _active_session(self) -> ScopeSession:

@@ -9,13 +9,12 @@ Wrapper version **V0.1** supports the **DreamSourceLab DSCope U2P20** and **U3P1
 3. Open PowerShell in the extracted folder. The wrapper uses the Python standard library.
 
 ```powershell
-py -m dscope --quiet list
-py -m dscope --quiet list --verbose
-py -m dscope --quiet open
-py smoke_test.py --quiet
+py -m dscope list
+py -m dscope list --verbose
+py -m dscope capture
 ```
 
-`list` shows each device's model and number. Add `--verbose` to read acquisition limits from the driver. `open` checks that the device can be activated and then releases it. The smoke test acquires an automatic CH0 frame and prints the sample count, sample rate, and ADC code range. See [Examples](#examples) for triggered captures, voltage conversion, and calibration.
+`list` shows each device's model and number. Add `--verbose` to open the device and read its acquisition limits. `capture` acquires an automatic CH0 frame and prints the sample count, sample rate, and voltage statistics. See [Examples](#examples) for triggered captures and calibration.
 
 ## Project layout
 
@@ -50,13 +49,11 @@ Device numbers in `list` start at `1`. Channel indexes start at `0`. With multip
 
 ```powershell
 py -m dscope list --verbose
-py -m dscope --quiet list --verbose --device 1
-py -m dscope --quiet --model u3p100 list --verbose
+py -m dscope list --verbose --device 1
+py -m dscope --model u3p100 list --verbose
 ```
 
-`--verbose` (`-v`) opens each matching device to query its DSO channels, supported mV/div settings, ADC resolution and reference codes, minimum sample rate, and maximum sample rate and buffer capacity per channel for each enabled input count. The command reads these limits without starting an acquisition. Use `--device N` to inspect a single device and `--quiet` to suppress the native driver log.
-
-For the original V0.1 bundle, replace `dscope/__main__.py` with the updated file before using `list --verbose`.
+`--verbose` (`-v`) opens each matching device to query its DSO channels, supported mV/div settings, ADC resolution and reference codes, minimum sample rate, and maximum sample rate and buffer capacity per channel for each enabled input count. Use `--device N` to inspect a single device and `--driver-log` before `list` to see the native driver log.
 
 Add supported models in `dscope/models.py`. The native library needs a profile for each model, and the bundle needs its `.bin` and any required `.fw`. The current decoder expects two available 8-bit channels. Other sample widths or channel layouts require decoder changes.
 
@@ -67,72 +64,63 @@ Run `py -m dscope [global options] <command> [command options]`. Use `python3` i
 | Global option | Purpose |
 | --- | --- |
 | `--model u2p20` / `--model u3p100` | Filter by model. The default discovers both supported models. |
-| `--quiet` | Suppress native driver logs. Command output and Python errors remain visible. |
+| `--driver-log` | Show native driver logs, which are hidden by default. |
 | `--library PATH` | Path to the DLL or `.so`. The default is the library in the project's `native/` directory. |
 | `--resources PATH` | Directory containing FPGA bitstreams and USB firmware. The default is the project's `res/` directory. |
-| `--wait SEC` | Device discovery timeout. The default is 3 seconds. Use `0` for a single check. |
 
 | Command | Action |
 | --- | --- |
-| `list [--verbose] [--device N]` | List detected devices and their numbers. Add `--verbose` to read DSO limits and `--device N` to select a single device. |
-| `open [--device N]` | Open the device, verify it is active, then release it. |
-| `configure [--device N]` | Set `--device-mode` to `dso` or `analog` and `--operation-mode` to `normal` or `internal-test` for the open session. |
-| `capture [--device N]` | Acquire a single buffered DSO frame and print summary statistics. |
-| `calibrate [--device N]` | Measure zero and a known DC reference voltage, then save a JSON profile. |
+| `list [--verbose] [--device N] [--probe FACTOR]` | List detected devices and their numbers. Add `--verbose` to read DSO limits, `--device N` to select a single device, and `--probe` to show ranges for a particular probe. |
+| `capture [--device N]` | Acquire a buffered DSO frame and print voltage statistics. |
+| `calibrate [--device N]` | Run built-in hardware calibration or fit a two-point JSON profile from a known DC voltage. |
 
-`configure` is useful for checking what modes the device accepts. `capture` selects buffered DSO and applies the settings from its own invocation.
+The CLI captures in normal mode with DC coupling, a 50% trigger position, and a five-second frame timeout. Use `Scope.configure()`, `Scope.capture()`, and `Trigger` in Python scripts for other modes, AC coupling, custom timeouts, or trigger position.
 
 ### `capture` options
 
 | CLI option | `Scope.capture()` argument | Default and behavior |
 | --- | --- | --- |
-| `--channels 0,1` | `channels=(0, 1)` | Defaults to CH0. Select CH0, CH1, or both. |
-| `--trigger auto` / `0` / `1` | `trigger_channel=None` / `0` / `1` | The CLI defaults to triggering on the first selected channel in normal mode. The Python API defaults to auto. Use auto for internal-test mode. |
-| `--edge rising` / `falling` | `edge="rising"` / `"falling"` | Defaults to `rising`. |
-| `--level-adc 93` | `level_adc=93` | Trigger threshold in ADC codes, from 0 to 255. Defaults to 128. |
-| `--sample-rate 1000000` | `sample_rate_hz=1_000_000` | Samples per second **per channel**. Defaults to 10,000,000. |
-| `--samples 16384` | `samples=16_384` | Samples **per channel**. The default is the buffered depth reported by the driver. For an initial test, request `16384`. |
-| `--pretrigger 50` | `pretrigger_percent=50` | Trigger position from 0 to 90%. Defaults to 50. |
-| `--mv-div 200` | `mv_div=200` | Millivolts per division **at the scope input**. Defaults to 1000. |
-| `--coupling dc` / `ac` | `coupling="dc"` / `"ac"` | Input coupling. Defaults to `dc`. |
-| `--operation-mode normal` / `internal-test` | `operation_mode="normal"` / `"internal-test"` | Defaults to `normal`. The internal test signal requires auto triggering. |
-| `--timeout 10` | `timeout=10` | Frame timeout in seconds. Defaults to 5. |
-| `--calibration FILE` | `Scope(calibration=FILE)` | Use a DC calibration profile for voltage conversion. In ADC output mode, also print the calibrated mean. |
-| `--units mv` | `frame.millivolts(channel)` | Display min, max, and mean in mV and use mV for YAML exports. Defaults to `adc`. |
-| `--probe-factor 10` | `frame.millivolts(channel, probe_factor=10)` | Set the nominal probe attenuation with `--units mv`. Defaults to 1× when no calibration profile is supplied. |
-| `--out capture.yaml` | `save_yaml(frame, "capture.yaml", units="mv")` | Export metadata and all samples to YAML under `samples_adc` or `samples_mv`, according to the selected units. |
+| `--channels 0,1` | `channels=(0, 1)` | Override the input selection. The default is CH0, the explicit trigger input, both inputs for a combined trigger, or the channel setup inferred from the calibration. |
+| `--trigger auto` / `0` / `1` | `Trigger(channel=None)` / `Trigger(channel=0)` / `Trigger(channel=1)` | Automatic capture by default. Adding only `--level` or `--edge` selects the first requested input. |
+| `--trigger and` / `or` | `Trigger(combine="and")` / `Trigger(combine="or")` | Select the device's combined CH0/CH1 trigger source and default to recording both inputs. |
+| `--edge rising` / `falling` | `Trigger(edge="rising")` / `Trigger(edge="falling")` | Defaults to `rising`. |
+| `--level 500mV` / `122adc` | `Trigger(channel=0, level_mv=500)` / `Trigger(channel=0, level_adc=122)` | Threshold at the probe tip or raw code from 0 to 255. Accepts `mV`, `V`, or `adc`. A bare number means mV. An edge trigger with no level uses `128adc`. |
+| `--sample-rate 1000000` | `sample_rate_hz=1_000_000` | Defaults to 1 MS/s per channel in the CLI. |
+| `--samples 16384` | `samples=16_384` | Defaults to 16,384 samples per channel in the CLI. |
+| `--mv-div 1000 --probe 10` | `mv_div=1000, probe_factor=10` | Scale at the probe tip, in mV/div. The API selects the corresponding hardware range. |
+| `--calibration FILE` | `Scope(calibration=FILE)` | Use the profile for voltage thresholds and output. Select `--channels` or `--mv-div` when the profile provides several matching choices. |
+| `--probe 10` | `Scope(probe_factor=10)` or `scope.capture(probe_factor=10, ...)` | Set the attenuation for range selection, voltage thresholds, and output. Defaults to the profile's stored probe factor or 1×. Supply the original factor explicitly to load an older profile. |
+| `--raw` | `frame.samples_by_channel` | Display and export raw ADC codes. The default output is in mV. |
+| `--out capture.yaml` | `save_yaml(frame, "capture.yaml", units="mv")` | Save all samples and metadata to YAML. Use `--raw` to export `samples_adc`. The default key is `samples_mv`. |
 
-All channels in a capture share the same `--mv-div` and `--coupling`. The hardware trigger takes a raw ADC code. The JSON profile applies when converting the captured samples to voltage. CH0 and CH1 are captured in the same time window, and either enabled input can be the hardware trigger source.
+`list --verbose --probe 10` reports the available scales at the tip of a 10× probe. If `--mv-div` is omitted, the CLI uses a range inferred from the profile or the default hardware setting, which gives 10 V/div at the tip of a 10× probe. Python, YAML exports, and new calibration JSON all use probe-tip mV/div.
 
-Use `--coupling ac` to block the DC component at the input. With a steady DC voltage applied, the samples settle near the zero code after the coupling transient. To capture an AC-coupled frame on CH0, apply a periodic signal and run the following command.
+Combined triggers use one edge direction and accept either a common threshold or a pair ordered CH0, CH1. For example, `--trigger or --level=-250mV,500mV` sets separate voltage thresholds. Use `--level=93adc,103adc` to set raw codes. Both levels must use the same kind of unit. A calibration profile for a combined capture must match the input range and include both channels with both inputs enabled.
 
-```powershell
-py -m dscope --quiet capture --channels 0 --coupling ac --trigger auto --mv-div 200 --sample-rate 1000000 --samples 16384
-```
+A voltage threshold uses the same calibration coefficients as sample conversion for that channel. Without a saved profile, the driver uses the configured vertical offset for the threshold and can report a measured offset with the frame. Thresholds outside the ADC range raise an error. The driver receives the nearest ADC code for each trigger input. With a voltage threshold, the YAML trigger metadata includes the requested `level_mv` and the applied `level_adc`.
 
-In Python, pass `coupling="ac"` to `scope.capture()`. Two-point JSON profiles require DC coupling.
+In Python, pass `coupling="ac"` to `scope.capture()` to block the DC component. With steady DC applied, samples settle near the zero code after the coupling transient. Two-point JSON profiles require DC coupling.
 
 ### `calibrate` options
 
 | Option | Purpose |
 | --- | --- |
 | `--channels 0,1` | Save separate coefficients for CH0 and CH1 in one file. Use `0` or `1` for a single channel. |
-| `--channel 0` | Alternate single-channel syntax. Use it in place of `--channels`. |
-| `--mv-div 200` | Required input range in mV/div. |
-| `--reference-mv 5000` | Required nonzero DC reference voltage **at the probe tip**, in mV. Enter the value measured with a multimeter. |
+| `--mv-div 2000` | Vertical scale at the probe tip, in mV/div. If omitted, the default hardware setting gives 10 V/div with a 10× probe. |
+| `--probe 10` | Attenuation of the probes used for the measurements. Defaults to 1× and determines which input range corresponds to `--mv-div`. |
+| `--reference 5V` | Fit a profile using this nonzero measured DC voltage **at the probe tip**. Accepts `V` or `mV`, with mV as the default. |
 | `--out calibration-dual.json` | Output path. Defaults to `calibration.json`. |
-| `--hardware` | Run and save DSView hardware calibration first. |
-| `--hardware-timeout 120` | Hardware calibration timeout in seconds. Defaults to 120. |
+| `--hardware` | Run and save DSView hardware calibration. Add `--reference` to fit a two-point profile afterwards. |
 
 With no channel selection, the two-point procedure uses CH0. Adding `--hardware` defaults the channel selection to both inputs. The CLI requests 16,384 samples per frame at 1 MS/s per channel in normal mode with DC coupling. It saves the profile after fitting all selected channels successfully. A successful save replaces any file at the output path. Use a distinct `--out` to keep a separate profile.
 
 ### `smoke_test.py` options
 
-The script requests an automatic frame of 16,384 samples in normal mode with DC coupling at 1 MS/s per channel. `--channels` accepts `0`, `1`, or `0,1`. Set the input range with `--mv-div`, which defaults to 1000. Device and driver options include `--model`, `--device`, `--library`, `--resources`, and `--quiet`.
+The script requests an automatic frame of 16,384 samples in normal mode with DC coupling at 1 MS/s per channel. `--channels` accepts `0`, `1`, or `0,1`. `--mv-div` sets the scale at the probe tip. Device and driver options include `--model`, `--device`, `--library`, `--resources`, and `--quiet`.
 
 - A basic run prints the sample count and the minimum and maximum ADC codes.
 - `--probe-factor 10` enables nominal conversion to millivolts using the hardware zero. Use `--zero-adc 128.14` to supply a measured zero instead.
-- `--calibration FILE` applies the measured zero and scale from a JSON profile. Use it on its own for voltage conversion.
+- `--calibration FILE` applies the measured zero and scale from a JSON profile. For older profiles without `probe_factor`, also pass the original attenuation with `--probe-factor`.
 - With voltage conversion enabled, the script prints the minimum, maximum, and mean of the full frame, followed by the first 16 samples for each channel.
 
 ## Python API reference
@@ -140,18 +128,18 @@ The script requests an automatic frame of 16,384 samples in normal mode with DC 
 ### `Scope` lifecycle
 
 ```text
-Scope(library=None, resources=None, *, model=None, quiet=False, calibration=None)
+Scope(library=None, resources=None, *, model=None, quiet=False, calibration=None, probe_factor=None)
 ```
 
-`library` and `resources` accept strings or `Path` objects. From the project folder, `Scope()` finds the native library and resources alongside `dscope/`. Pass explicit paths when installing the wheel in another project. `calibration` accepts a JSON path or a `Calibration` object. A process can hold one active driver session. Use `with Scope(...) as scope` to release the device even if an exception occurs.
+`library` and `resources` accept strings or `Path` objects. From the project folder, `Scope()` finds the native library and resources alongside `dscope/`. Pass explicit paths when installing the wheel in another project. `calibration` accepts a JSON path or a `Calibration` object. `probe_factor` sets the session attenuation and defaults to the value in the calibration or 1×. A process can hold one active driver session. Use `with Scope(...) as scope` to release the device even if an exception occurs.
 
 | Call | Result |
 | --- | --- |
 | `scope.list_devices(wait=3.0)` | A list of `Device` objects with `name`, `model`, and `handle`. The handle refers to the current connection. |
 | `scope.open(device=None, wait=3.0)` | The activated `Device`. Omit `device` if there is one match, or pass an object or one-based number from the device list. |
-| `scope.voltage_ranges()` | A tuple of supported mV/div values read from the open device. |
+| `scope.voltage_ranges(probe_factor=None)` | The supported mV/div values at the probe tip. Omit the factor to use the session setting. |
 | `scope.configure(device_mode="dso", operation_mode="normal")` | Apply and verify modes on the open device. |
-| `scope.capture(...)` | One in-memory `Waveform`. Call it again to acquire another frame in the same session. |
+| `scope.capture(mv_div=1000, probe_factor=10, ...)` | One in-memory `Waveform` at 1 V/div on a 10× probe. Omit `probe_factor` to use the session setting. |
 | `scope.calibrate_hardware(timeout=120.0)` | Run hardware auto-calibration with both probes disconnected and save its result to the device. |
 | `scope.fit_calibration(zero, reference, reference_mv=5000, channel=0)` | Fit a profile from two frames in Python. Omit `channel` to fit every channel present in both frames. |
 
@@ -163,29 +151,29 @@ Driver failures, timeouts, and unavailable hardware raise `ScopeError`. Invalid 
 | --- | --- |
 | `samples_by_channel` | `dict[int, bytes]`. Each byte is one unsigned ADC code. `frame.samples_by_channel[0][i]` returns an `int` from 0 to 255. The data remains available after closing `Scope`. |
 | `sample_rate_hz` | Sample rate per channel. Sample index `i` is at time `i / frame.sample_rate_hz` relative to the start of the frame. |
-| `trigger_channel`, `edge`, `level_adc`, `pretrigger_percent` | Trigger settings for the capture. |
-| `model`, `operation_mode`, `coupling`, `mv_div` | Device model and acquisition settings. |
+| `trigger`, `trigger_channel`, `edge`, `level_adc`, `pretrigger_percent` | The requested `Trigger` and its settings. `trigger_channel` identifies a single input. For combined triggers, read `trigger.combine` for the mode and `level_adc` for the pair of applied codes in CH0, CH1 order. |
+| `model`, `operation_mode`, `coupling`, `mv_div`, `probe_factor` | Device model and acquisition settings. `mv_div` is the scale at the probe tip. |
 | `hardware_zero_adc`, `adc_span` | Per-channel hardware zero codes and the difference between the driver-reported ADC reference codes. |
 | `calibration` | The profile supplied to `Scope`, if any. |
 | `millivolts(channel, ...)` | A list of voltage samples in mV as `float` values. |
 
-`frame.millivolts(0)` uses the matching profile entry if you supplied one to `Scope`. Nominal conversion assumes a 1× probe. Use `frame.millivolts(0, probe_factor=10)` for the nominal scale with a 10× probe. You can also supply `zero_adc` and a measured `mv_per_code` at the point of measurement. Explicit overrides take precedence over the loaded profile. Choose either `probe_factor` or `mv_per_code` when specifying the scale.
+`frame.millivolts(0)` uses the matching profile entry if you supplied one to `Scope`. Nominal conversion uses `frame.mv_div`, which already accounts for attenuation. For post-processing, `frame.millivolts(0, probe_factor=10)` reinterprets the capture with the stated attenuation. You can also supply `zero_adc` and a measured `mv_per_code` at the probe tip. Explicit overrides take precedence over the loaded profile. Choose either `probe_factor` or `mv_per_code` when specifying the conversion.
 
 Raw ADC codes use an inverted scale. Positive voltages usually produce codes below the zero code. Nominal conversion uses the following equations.
 
 ```text
 adc_span = ref_max - ref_min
-mv_per_code = mv_div × 10 × probe_factor / adc_span
+mv_per_code = mv_div × 10 / adc_span
 millivolts = (zero_adc - adc_code) × mv_per_code
 ```
 
-The U2P20 profile sets the voltage scale references to 10 and 245, giving a span of 235 ADC code steps. Raw 8-bit samples can still range from 0 to 255. At 200 mV/div with a 10× probe, the reference span gives a nominal step of approximately 85.11 mV at the probe tip. The frame mean can vary by less than one ADC step as the proportion of samples in adjacent codes changes. [U2P20 driver profile](https://github.com/DreamSourceLab/DSView/blob/v1.3.2/libsigrok4DSL/hardware/DSL/dsl.h#L1030) · [DSView voltage conversion](https://github.com/DreamSourceLab/DSView/blob/v1.3.2/DSView/pv/view/dsosignal.cpp#L1494)
+The U2P20 profile sets the voltage scale references to 10 and 245, giving a span of 235 ADC code steps. Raw 8-bit samples can still range from 0 to 255. At 2000 mV/div at the probe tip, the reference span gives a nominal step of approximately 85.11 mV. The frame mean can vary by less than one ADC step as the proportion of samples in adjacent codes changes. [U2P20 driver profile](https://github.com/DreamSourceLab/DSView/blob/v1.3.2/libsigrok4DSL/hardware/DSL/dsl.h#L1030) · [DSView voltage conversion](https://github.com/DreamSourceLab/DSView/blob/v1.3.2/DSView/pv/view/dsosignal.cpp#L1494)
 
 ### `Calibration` and data export
 
 - `Calibration.from_frames(zero, reference, reference_mv=...)` fits a profile from two `Waveform` objects in Python. Acquire both frames in normal mode with DC coupling, using the same model, channels, and range. You can fit the profile after the capture session closes.
-- `Calibration.entries` contains `ChannelCalibration` records. `Calibration.for_channel(channel, mv_div)` returns the entry for a channel and range. Use `save(path)` to write the profile and `Calibration.load(path)` to read it.
-- Import `save_yaml` from `dscope.capture` to export raw samples. Pass `units="mv"` for voltage samples. For CSV, binary data, NumPy arrays, and plots, use the data from `Waveform` directly.
+- `Calibration.entries` contains `ChannelCalibration` records. `Calibration.for_channel(channel, mv_div)` looks up the scale at the tip. Use `save(path)` to write the profile and `Calibration.load(path)` to read it. For an older file, use `Calibration.load(path, probe_factor=10)` with its original attenuation.
+- Import `save_yaml` from `dscope.capture` to export raw samples. Pass `units="mv"` for tip-referenced voltage samples. YAML includes `mv_div` at the tip, `probe_factor`, and `adc_span`. In old YAML exports without `probe_factor`, `mv_div` is the hardware setting. The optional `main.py` post-processing script accepts `--probe-factor` for those files.
 
 ## Calibration and profile compatibility
 
@@ -193,7 +181,7 @@ The U2P20 profile sets the voltage scale references to 10 and 245, giving a span
 
 **Two-point calibration** uses the average ADC code with the input shorted to ground as zero. It computes the scale from the difference between that average and the average at a measured DC reference voltage. The wrapper applies the saved JSON profile during voltage conversion on the host. The fitted scale includes the attenuation of the probe used to take both measurements.
 
-1. Pick a range with enough headroom. For 5 V with a 10× probe, the examples use 200 mV/div. Use a smaller reference voltage for more sensitive ranges.
+1. Pick a range with enough headroom. For 5 V with a 10× probe, the examples use 2000 mV/div at the probe tip. Use a smaller reference voltage for more sensitive ranges.
 2. For a two-channel profile, record one frame with both probe tips shorted to ground. Disconnect the DC reference from both tips for this step.
 3. Apply the measured DC voltage to CH0 while leaving CH1 grounded, then move it to CH1 and ground CH0. Keep both channels enabled in each frame.
 4. Load the JSON profile with the same enabled channels and input range. To check it independently, apply a different measured voltage, for example 3 V for a profile fitted at 0 V and 5 V, and compare the frame mean with the multimeter reading.
@@ -204,17 +192,18 @@ The following version 1 profile uses sample values.
 {
   "version": 1,
   "model": "DSCope U2P20",
+  "probe_factor": 10,
   "entries": [
     {
       "channel": 0,
-      "mv_div": 200,
+      "mv_div_at_tip": 2000,
       "zero_adc": 128.14,
       "mv_per_code": 82.31,
       "capture_channels": [0, 1]
     },
     {
       "channel": 1,
-      "mv_div": 200,
+      "mv_div_at_tip": 2000,
       "zero_adc": 129.02,
       "mv_per_code": 83.10,
       "capture_channels": [0, 1]
@@ -223,7 +212,7 @@ The following version 1 profile uses sample values.
 }
 ```
 
-Loading a profile validates `"version": 1`, the model name, the JSON structure, and the numeric fields. Opening a device checks that its model and supported ranges match the profile. Before capture, the wrapper requires a matching entry for every enabled channel at the chosen `mv_div`, checks the channel set when recorded in the profile, and requires normal mode with DC coupling. The channel-set check applies to entries with `capture_channels`.
+Loading a profile validates `"version": 1`, the model name, the JSON structure, and the numeric fields. New entries store the probe-tip scale as `mv_div_at_tip`. For a legacy file with `mv_div` and no probe factor, pass `--probe` in the CLI or `probe_factor` to `Scope` or `Calibration.load`. Loading converts the saved hardware range to the probe-tip equivalent and retains both measured coefficients. Save the loaded profile to record its probe factor. Opening a device checks that its model and supported ranges match the profile. Before capture, the wrapper requires a matching entry for every enabled channel at the chosen `mv_div`, checks the channel set when recorded in the profile, and requires normal mode with DC coupling.
 
 Use the profile with the same physical scope and probes used to create it. Fit a new profile after changing probes or running hardware calibration again. Hardware calibration runs across the device's ranges. Each CLI two-point calibration run fits one `--mv-div` setting. You can store several ranges in one JSON file with unique channel and mV/div pairs. Use separate files for single-channel and dual-channel profiles at the same range.
 
@@ -247,8 +236,8 @@ The README has the build prerequisites, commands, and device checks for [Windows
 | `Use the Windows DLL from the capture-enabled bundle` | Use the project bundle's DLL or rebuild the pinned source with the included patch. |
 | `Missing DSView resource` | Check that `--resources` points to the directory containing the model's `.bin` file. |
 | `Install firmware bin file` appears in the log and loading fails | The USB controller is in bootloader mode. The driver looks for the model's `.fw` file in `res/`. |
-| `No triggered frame within ...` | Check the trigger input, edge, and threshold. Try `--trigger auto` and inspect the ADC minimum and maximum. |
-| `Choose mV/div ...` or a sample rate error | Use `list --verbose` to check the supported ranges and rate limits for the number of enabled inputs. |
+| `No triggered frame within ...` | Check the trigger input, edge, and threshold. Try an automatic capture with `--raw` and inspect the ADC minimum and maximum. |
+| `Unsupported vertical scale ...` or a sample rate error | Use `list --verbose --probe FACTOR` to check the supported ranges at the probe tip and rate limits. |
 | `requires channels (0,1) enabled` | The profile was measured with both inputs enabled. Use `--channels 0,1` or load a profile fitted for one input. |
 | `No saved calibration for CH... at ... mV/div` | Select the channel and range recorded in the profile, or fit another entry for your range. |
 | `Saved calibration applies to normal-mode DC captures` | Use normal mode and DC coupling, as during calibration. |
@@ -262,28 +251,27 @@ Run the Windows commands from the root of the extracted bundle unless a differen
 ### 1. First frame in millivolts on U2P20
 
 ```powershell
-py -m dscope --quiet --model u2p20 list --verbose
-py smoke_test.py --quiet --model u2p20 --channels 0 --mv-div 200 --probe-factor 10
+py -m dscope --model u2p20 list --verbose
+py -m dscope --model u2p20 capture --mv-div 2000 --probe 10
 ```
 
-The smoke test uses the hardware zero and nominal scale to report the voltage at a 10× probe tip. For a 1× probe, use `--probe-factor 1`.
+Capture uses the hardware zero and nominal scale to report the voltage at a 10× probe tip. For a 1× probe, omit `--probe`.
 
 ### 2. Check a U3P100
 
 ```powershell
-py -m dscope --model u3p100 list --verbose
-py -m dscope --model u3p100 open
-py -m dscope --model u3p100 capture --channels 0,1 --trigger auto --sample-rate 1000000 --samples 16384 --mv-div 200
+py -m dscope --driver-log --model u3p100 list --verbose
+py -m dscope --model u3p100 capture --channels "0,1" --mv-div 200
 ```
 
-These commands leave native logs enabled to show detection, activation, and FPGA setup. With several U3P100 units connected, check their numbers in `list` and add the desired `--device N` to `open` and `capture`.
+The first command shows native logs for detection, activation, and FPGA setup. With several U3P100 units connected, check their numbers in `list` and add `--device N` to `capture`.
 
 ### 3. Capture both channels on a CH0 rising edge and export to YAML
 
 Apply a periodic signal to CH0 that crosses the trigger threshold. The example uses ADC code 93. Choose the threshold for your signal.
 
 ```powershell
-py -m dscope --quiet --model u2p20 capture --channels 0,1 --trigger 0 --edge rising --level-adc 93 --sample-rate 1000000 --samples 16384 --pretrigger 50 --mv-div 100 --timeout 10 --out capture.yaml
+py -m dscope --model u2p20 capture --channels "0,1" --trigger 0 --level 93adc --mv-div 100 --raw --out capture.yaml
 ```
 
 To trigger on a CH1 falling edge, use `--trigger 1 --edge falling` and choose a threshold for CH1.
@@ -291,21 +279,21 @@ To trigger on a CH1 falling edge, use `--trigger 1 --edge falling` and choose a 
 ### 4. Calibrate CH0 and verify the result
 
 ```powershell
-py -m dscope --quiet --model u2p20 calibrate --channel 0 --mv-div 200 --reference-mv 5000 --out calibration-ch0.json
-py smoke_test.py --quiet --model u2p20 --channels 0 --mv-div 200 --calibration calibration-ch0.json
+py -m dscope --model u2p20 calibrate --mv-div 2000 --probe 10 --reference 5V --out calibration-ch0.json
+py -m dscope --model u2p20 capture --calibration calibration-ch0.json
 ```
 
 At the first prompt, short the probe tip to ground with the 5 V source disconnected. Then apply the measured 5 V reference to that probe. To compare the calibrated and nominal scales, capture another frame on the same input and range.
 
 ```powershell
-py smoke_test.py --quiet --model u2p20 --channels 0 --mv-div 200 --probe-factor 10
+py -m dscope --model u2p20 capture --mv-div 2000 --probe 10
 ```
 
 ### 5. Save calibration for both channels in one JSON file
 
 ```powershell
-py -m dscope --quiet --model u2p20 calibrate --channels 0,1 --mv-div 200 --reference-mv 5000 --out calibration-dual.json
-py smoke_test.py --quiet --model u2p20 --channels 0,1 --mv-div 200 --calibration calibration-dual.json
+py -m dscope --model u2p20 calibrate --channels "0,1" --mv-div 2000 --probe 10 --reference 5V --out calibration-dual.json
+py -m dscope --model u2p20 capture --calibration calibration-dual.json
 ```
 
 Follow the prompts to ground both probe tips, then apply 5 V to CH0 with CH1 grounded, then move 5 V to CH1 and ground CH0. To run hardware calibration first, add `--hardware` after `calibrate`. The first prompt will ask you to disconnect both probes from the scope.
@@ -313,14 +301,16 @@ Follow the prompts to ground both probe tips, then apply 5 V to CH0 with CH1 gro
 ### 6. Capture with a JSON profile using the CLI
 
 ```powershell
-py -m dscope --quiet --model u2p20 capture --channels 0,1 --trigger auto --mv-div 200 --sample-rate 1000000 --samples 16384 --calibration calibration-dual.json --units mv --out capture.yaml
+py -m dscope capture --calibration calibration-dual.json --out capture.yaml
 ```
 
-The CLI prints calibrated voltage statistics for both channels and saves every sample under `samples_mv`. The profile already accounts for the probe used during calibration. For nominal 10× conversion, replace `--calibration calibration-dual.json` with `--probe-factor 10`.
+The CLI reads both channels and the range from the profile in example 5. It prints calibrated voltage statistics and saves every sample under `samples_mv`. For a nominal 10× capture with the same channels and range, use `capture --channels "0,1" --mv-div 2000 --probe 10 --out capture.yaml`.
 
 ### 7. Run hardware calibration from Python
 
 Disconnect both probes from the scope before running this example. The driver writes the result to the scope's memory.
+
+The corresponding CLI command is `py -m dscope calibrate --hardware`.
 
 ```python
 from dscope import Scope
@@ -342,7 +332,7 @@ from dscope import Scope
 with Scope(model="u2p20", quiet=True, calibration="calibration-dual.json") as scope:
     device = scope.open()
     print(device.name, scope.voltage_ranges())
-    frame = scope.capture(channels=(0, 1), mv_div=200, sample_rate_hz=1_000_000, samples=16_384)
+    frame = scope.capture(channels=(0, 1), mv_div=2000, sample_rate_hz=1_000_000, samples=16_384)
 
 for ch, codes in frame.samples_by_channel.items():
     mv = frame.millivolts(ch)
@@ -368,32 +358,51 @@ with Scope(model="u2p20", quiet=True) as scope:
         writer.writerow(("frame", "peak_to_peak_mv"))
         for index in range(5):
             frame = scope.capture(channels=(0,), trigger_channel=0, edge="rising", level_adc=93,
-                                  sample_rate_hz=1_000_000, samples=16_384, mv_div=100, timeout=10)
-            mv = frame.millivolts(0, probe_factor=10)
+                                  sample_rate_hz=1_000_000, samples=16_384, mv_div=1000,
+                                  probe_factor=10, timeout=10)
+            mv = frame.millivolts(0)
             writer.writerow((index, max(mv) - min(mv)))
 ```
 
 Each call waits for a trigger and returns a separate frame. Events can arrive between readout and rearming. The sample rate describes the spacing of samples within each frame. This version supports buffered acquisition through the CLI and Python API.
 
-### 10. Convert a voltage threshold from mV to an ADC code
+### 10. Set a calibrated trigger threshold in mV
 
 This example uses the single-channel profile from example 4 to set a threshold of 1.5 V at the probe tip.
 
 ```python
-from dscope import Calibration, Scope
+from dscope import Scope, Trigger
 
-calibration = Calibration.load("calibration-ch0.json")
-entry = calibration.for_channel(channel=0, mv_div=200)
-level_adc = round(entry.zero_adc - 1500 / entry.mv_per_code)
-if not 0 <= level_adc <= 255:
-    raise ValueError("Threshold is outside the ADC range")
-
-with Scope(model="u2p20", quiet=True, calibration=calibration) as scope:
+trigger = Trigger(channel=0, edge="rising", level_mv=1500, pretrigger_percent=50)
+with Scope(model="u2p20", quiet=True, calibration="calibration-ch0.json") as scope:
     scope.open()
-    frame = scope.capture(channels=(0,), trigger_channel=0, edge="rising", level_adc=level_adc,
-                          mv_div=200, sample_rate_hz=1_000_000, samples=16_384, timeout=10)
+    frame = scope.capture(channels=(0,), trigger=trigger,
+                          mv_div=2000, sample_rate_hz=1_000_000, samples=16_384, timeout=10)
 
-print(f"ADC threshold {level_adc}, received {len(frame.samples_by_channel[0])} samples")
+print(f"ADC threshold {frame.level_adc}, received {len(frame.samples_by_channel[0])} samples")
+```
+
+The equivalent CLI command uses the same profile for the trigger threshold and the exported millivolts.
+
+```powershell
+py -m dscope capture --trigger 0 --level 1.5V --calibration calibration-ch0.json --out capture.yaml
+```
+
+For a combined trigger, use the two-channel profile from example 5. Use `and` to select the device's AND source or `or` to select its OR source.
+
+```python
+from dscope import Scope, Trigger
+
+trigger = Trigger(combine="or", edge="rising", level_mv=(500, 750))
+with Scope(model="u2p20", calibration="calibration-dual.json") as scope:
+    scope.open()
+    frame = scope.capture(channels=(0, 1), trigger=trigger, mv_div=2000, samples=16_384)
+
+print(frame.trigger.combine, frame.level_adc)
+```
+
+```powershell
+py -m dscope capture --trigger or --level "500mV,750mV" --calibration calibration-dual.json --out capture.yaml
 ```
 
 ### 11. Build a wheel and use it in another project

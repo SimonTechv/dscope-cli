@@ -12,10 +12,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Union
 
-from .models import model_from_name
+from .models import _positive_finite, _select_voltage_range, model_from_name
 from .native import ScopeError, ScopeSession, _ActiveDeviceInfo, _bind
-from .waveform import DEFAULT_SAMPLE_RATE_HZ, Waveform
+from .trigger import Trigger
+from .waveform import DEFAULT_SAMPLE_RATE_HZ, Waveform, _voltage_scale
 
+
+_DEFAULT_INPUT_MV_DIV = 1000
 
 # ABI values from DSView's libsigrok4DSL/libsigrok.h.
 _DSO = 1
@@ -48,12 +51,14 @@ _MAX_DSO_SAMPLERATE = 30073
 _PROBE_ENABLED = 30080
 _PROBE_COUPLING = 30081
 _PROBE_VDIV = 30082
+_PROBE_OFFSET = 30088
 _PROBE_HW_OFFSET = 30089
 _PROBE_COMB_COMP_EN = 30096
 _LIMIT_SAMPLES = 50001
 _DEVICE_MODES = {"dso": _DSO, "analog": 2}
 _OPERATION_MODES = {"normal": 0, "internal-test": 1}
 _COUPLINGS = {"dc": 0, "ac": 1}
+_COMBINED_TRIGGER_SOURCES = {"and": 3, "or": 4}
 
 
 class _GSList(C.Structure):
@@ -102,6 +107,8 @@ class _PendingFrame:
     read_hardware_zero: Callable[[], dict[int, int]]
     model: str
     adc_span: int
+    level_adc: Union[int, tuple[int, int]]
+    mv_div: float
     ready: threading.Event = field(default_factory=threading.Event)
     samples: bytes = b""
     error: str = ""
@@ -271,21 +278,29 @@ class _Driver:
             raise ScopeError("Expected channels 0 and 1")
         return channels
 
-    def configure_capture(self, channels, trigger, edge, level_adc, rate, samples,
-                          pretrigger, operation, coupling, mv_div, calibration):
+    def configure_capture(self, channels, trigger, rate, samples, operation, coupling,
+                          mv_div, calibration, probe_factor):
         info, model = self.active_scope()
-        if calibration is not None:
-            for channel in channels:
-                calibration.for_capture(channel, model=model, channels=channels, mv_div=mv_div,
-                                        coupling=coupling, operation_mode=operation)
         self.set_modes("dso", operation)
         if self.get(_ZERO, self.get_bool):
             raise ScopeError("The driver requires zero calibration. Run hardware calibration first.")
-        ranges = self.get_values(_PROBE_VDIV, b"vdivs")
-        if mv_div not in ranges:
-            raise ValueError(f"Choose mV/div from {ranges}")
+        input_ranges = self.get_values(_PROBE_VDIV, b"vdivs")
+        ranges = tuple(value * probe_factor for value in input_ranges)
+        if mv_div is None:
+            mv_div = (_DEFAULT_INPUT_MV_DIV * probe_factor if calibration is None
+                      else calibration._capture_range(channels))
+        _positive_finite(mv_div, "mV/div at the probe tip")
+        range_index = _select_voltage_range(mv_div, ranges)
+        input_mv_div = input_ranges[range_index]
+        mv_div = ranges[range_index]
+        entries = {}
         if calibration is not None:
             calibration.validate_ranges(ranges)
+            for channel in channels:
+                entries[channel] = calibration.for_capture(
+                    channel, model=model, channels=channels, mv_div=mv_div,
+                    coupling=coupling, operation_mode=operation,
+                )
         clock = self.get(_MAX_DSO_SAMPLERATE, self.get_uint64) // len(channels)
         minimum = min(self.get_values(_SAMPLERATE, b"samplerates"))
         if not minimum <= rate <= clock or clock % rate:
@@ -294,11 +309,12 @@ class _Driver:
         adc_max = self.get(_REF_MAX, self.get_uint32)
         if self.get(_UNIT_BITS, self.get_byte) != 8 or not 0 <= adc_min < adc_max <= 255:
             raise ScopeError("The driver reported an unsupported ADC format")
+        adc_span = adc_max - adc_min
         probes = self.channels()
         for channel in channels:
             self.set(_PROBE_ENABLED, self.new_bool(True), f"Enable CH{channel}", probes[channel])
             self.set(_PROBE_COUPLING, self.new_byte(_COUPLINGS[coupling]), f"Set CH{channel} coupling", probes[channel])
-            self.set(_PROBE_VDIV, self.new_uint64(mv_div), f"Set CH{channel} range", probes[channel])
+            self.set(_PROBE_VDIV, self.new_uint64(input_mv_div), f"Set CH{channel} range", probes[channel])
         for channel in probes.keys() - channels:
             self.set(_PROBE_ENABLED, self.new_bool(False), f"Disable CH{channel}", probes[channel])
         self.set(_INSTANT, self.new_bool(False), "Set buffered DSO acquisition")
@@ -314,15 +330,35 @@ class _Driver:
         # DSView expresses its time base in ns per horizontal division (10 divisions).
         timebase = limit * 1_000_000_000 // (rate * 10)
         self.set(_TIMEBASE, self.new_uint64(timebase), "Set time base")
-        self.set(_TRIGGER_POSITION, self.new_byte(pretrigger), "Set trigger position")
+        self.set(_TRIGGER_POSITION, self.new_byte(trigger.pretrigger_percent), "Set trigger position")
         source = 0
-        if trigger is not None:
-            self.set(_TRIGGER_VALUE, self.new_byte(level_adc), "Set trigger level", probes[trigger])
-            self.set(_TRIGGER_SLOPE, self.new_byte(int(edge == "falling")), "Set trigger edge")
-            source = trigger + 1
+        level_adc = trigger.level_adc
+        trigger_channels = trigger.channels
+        if trigger_channels:
+            level_mv = trigger.level_mv
+            requested_levels = trigger._levels(level_mv if level_mv is not None else level_adc)
+            codes = []
+            for channel, level in zip(trigger_channels, requested_levels):
+                if level_mv is not None:
+                    entry = entries.get(channel)
+                    # Acquisition starts with the configured vertical offset as its hardware zero.
+                    zero_adc = self.get(_PROBE_OFFSET, self.get_uint16, probes[channel]) if entry is None else None
+                    scale = _voltage_scale(channel, mv_div=mv_div, adc_span=adc_span, zero_adc=zero_adc,
+                                           calibration_entry=entry)
+                    level = scale.adc_code(level)
+                codes.append(level)
+            for channel, code in zip(trigger_channels, codes):
+                self.set(_TRIGGER_VALUE, self.new_byte(code), f"Set CH{channel} trigger level", probes[channel])
+            self.set(_TRIGGER_SLOPE, self.new_byte(int(trigger.edge == "falling")), "Set trigger edge")
+            if trigger.combine is None:
+                source = trigger_channels[0] + 1
+                level_adc = codes[0]
+            else:
+                source = _COMBINED_TRIGGER_SOURCES[trigger.combine]
+                level_adc = (codes[0], codes[1])
         self.set(_TRIGGER_SOURCE, self.new_byte(source), "Set trigger source")
-        return _PendingFrame(info.di, limit, len(channels), trigger is not None,
-                             lambda: self.read_hardware_zero(probes, channels), model, adc_max - adc_min)
+        return _PendingFrame(info.di, limit, len(channels), bool(trigger_channels),
+                             lambda: self.read_hardware_zero(probes, channels), model, adc_span, level_adc, mv_div)
 
     def read_hardware_zero(self, probes, channels):
         offsets = {}
@@ -461,7 +497,7 @@ def configure_modes(session: ScopeSession, *, device_mode: str = "dso",
         driver.set_modes(device_mode, operation_mode)
 
 
-def voltage_ranges(session: ScopeSession) -> tuple[int, ...]:
+def _input_voltage_ranges(session: ScopeSession) -> tuple[int, ...]:
     with _CAPTURE_LOCK:
         driver = _Driver(session)
         driver.active_scope()
@@ -475,49 +511,58 @@ def calibrate_hardware(session: ScopeSession, *, timeout: float) -> None:
         _Driver(session).calibrate_hardware(timeout)
 
 
-def capture_waveform(session: ScopeSession, *, channels=(0,), trigger_channel=None,
+def capture_waveform(session: ScopeSession, *, channels=(0,), trigger=None, trigger_channel=None,
                      edge="rising", level_adc=128, sample_rate_hz=DEFAULT_SAMPLE_RATE_HZ,
                      samples=None, pretrigger_percent=50, operation_mode="normal",
-                     coupling="dc", mv_div=1000, timeout=5.0, calibration=None) -> Waveform:
+                     coupling="dc", mv_div=None, timeout=5.0, calibration=None, probe_factor=None) -> Waveform:
     """Read one buffered DSO waveform, optionally gated by the hardware trigger."""
     channels = tuple(channels)
     if channels not in ((0,), (1,), (0, 1), (1, 0)) or any(type(ch) is not int for ch in channels):
         raise ValueError("channels must select CH0, CH1, or both")
     channels = tuple(sorted(channels))
-    if trigger_channel is not None:
-        if type(trigger_channel) is not int or trigger_channel not in channels:
-            raise ValueError("The trigger channel must be enabled")
-        if operation_mode == "internal-test":
-            raise ValueError("Use trigger auto with the internal test signal")
-    if edge not in ("rising", "falling"):
-        raise ValueError("edge must be rising or falling")
-    if not isinstance(level_adc, int) or not 0 <= level_adc <= 255:
-        raise ValueError("level_adc must be an integer from 0 to 255")
+    if trigger is None:
+        if level_adc is None:
+            raise ValueError("level_adc must be an integer from 0 to 255")
+        trigger = Trigger(channel=trigger_channel, edge=edge, level_adc=level_adc,
+                          pretrigger_percent=pretrigger_percent)
+    elif not isinstance(trigger, Trigger):
+        raise TypeError("trigger must be a Trigger")
+    elif (trigger_channel, edge, level_adc, pretrigger_percent) != (None, "rising", 128, 50):
+        raise ValueError("Set channel, edge, threshold, and pretrigger on Trigger when passing trigger")
+    if trigger.combine is not None and channels != (0, 1):
+        raise ValueError("A combined trigger requires both CH0 and CH1 enabled")
+    if trigger.channel is not None and trigger.channel not in channels:
+        raise ValueError("The trigger channel must be enabled")
+    if trigger.channels and operation_mode == "internal-test":
+        raise ValueError("Use trigger auto with the internal test signal")
     if type(sample_rate_hz) is not int or sample_rate_hz <= 0:
         raise ValueError("Sample rate must be a positive integer")
     if samples is not None and (type(samples) is not int or samples < 1024 or samples % 2):
         raise ValueError("Sample count must be an even integer of at least 1024 per channel")
-    if type(pretrigger_percent) is not int or not 0 <= pretrigger_percent <= 90:
-        raise ValueError("Pretrigger position must be an integer from 0 to 90 percent")
     _mode_value(_OPERATION_MODES, operation_mode, "operation mode")
     _mode_value(_COUPLINGS, coupling, "coupling")
-    if type(mv_div) is not int or mv_div <= 0:
-        raise ValueError("mV/div must be a positive integer")
+    if mv_div is not None:
+        _positive_finite(mv_div, "mV/div at the probe tip")
     if not math.isfinite(timeout) or not 0 < timeout <= threading.TIMEOUT_MAX:
         raise ValueError("timeout must be a positive, finite number of seconds")
+    if probe_factor is None:
+        probe_factor = 1 if calibration is None else calibration.probe_factor
+    _positive_finite(probe_factor, "Probe factor")
+    if calibration is not None:
+        calibration._check_probe_factor(probe_factor)
     if not _CAPTURE_LOCK.acquire(blocking=False):
         raise ScopeError("A capture is already running")
     try:
         driver = _Driver(session)
-        frame = driver.configure_capture(channels, trigger_channel, edge, level_adc,
-                                         sample_rate_hz, samples, pretrigger_percent,
-                                         operation_mode, coupling, mv_div, calibration)
+        frame = driver.configure_capture(channels, trigger, sample_rate_hz, samples,
+                                         operation_mode, coupling, mv_div, calibration, probe_factor)
         interleaved = driver.collect(frame, timeout)
         stride = len(channels)
         data = {channel: interleaved[index::stride] for index, channel in enumerate(channels)}
-        return Waveform(sample_rate_hz, trigger_channel, edge, level_adc, pretrigger_percent,
-                        operation_mode, coupling, mv_div, data, hardware_zero_adc=frame.hardware_zero_adc,
-                        calibration=calibration, model=frame.model, adc_span=frame.adc_span)
+        return Waveform(sample_rate_hz, trigger.channel, trigger.edge, frame.level_adc, trigger.pretrigger_percent,
+                        operation_mode, coupling, frame.mv_div, data, hardware_zero_adc=frame.hardware_zero_adc,
+                        calibration=calibration, model=frame.model, adc_span=frame.adc_span,
+                        trigger=trigger, probe_factor=probe_factor)
     finally:
         _CAPTURE_LOCK.release()
 
@@ -539,6 +584,12 @@ def _yaml_float(value: float) -> str:
     return text
 
 
+def _yaml_trigger_level(level):
+    if isinstance(level, tuple):
+        return f"[{', '.join(map(_yaml_float, level))}]"
+    return _yaml_float(level)
+
+
 def save_yaml(waveform: Waveform, path: Union[str, Path], *, units: str = "adc",
               probe_factor: Optional[float] = None) -> None:
     """Write planar samples in ADC codes or millivolts as YAML."""
@@ -547,8 +598,13 @@ def save_yaml(waveform: Waveform, path: Union[str, Path], *, units: str = "adc",
     if probe_factor is not None and units != "mv":
         raise ValueError("probe_factor requires units='mv'")
     format_sample = _yaml_float if units == "mv" else str
+    mv_div = waveform._mv_div_for_probe(probe_factor)
+    factor = waveform.probe_factor if probe_factor is None else probe_factor
     path = Path(path)
-    trigger = waveform.trigger_channel
+    trigger = waveform.trigger
+    source = trigger.combine if trigger is not None else None
+    if waveform.trigger_channel is not None:
+        source = f"CH{waveform.trigger_channel}"
     temporary = None
     try:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n",
@@ -556,15 +612,16 @@ def save_yaml(waveform: Waveform, path: Union[str, Path], *, units: str = "adc",
             temporary = Path(stream.name)
             stream.write(f"sample_rate_hz: {waveform.sample_rate_hz}\n")
             stream.write(f"operation_mode: {waveform.operation_mode}\n")
-            stream.write(f"coupling: {waveform.coupling}\nmv_div: {waveform.mv_div}\n")
+            stream.write(f"coupling: {waveform.coupling}\nmv_div: {_yaml_float(mv_div)}\n")
+            stream.write(f"probe_factor: {_yaml_float(factor)}\nadc_span: {waveform.adc_span}\n")
             count = len(next(iter(waveform.samples_by_channel.values())))
             stream.write(f"samples_per_channel: {count}\n")
-            stream.write("trigger:\n")
-            if trigger is None:
-                stream.write("  source: auto\n")
-            else:
-                stream.write(f"  source: CH{trigger}\n  edge: {waveform.edge}\n")
-                stream.write(f"  level_adc: {waveform.level_adc}\n")
+            stream.write(f"trigger:\n  source: {source or 'auto'}\n")
+            if source is not None:
+                stream.write(f"  edge: {waveform.edge}\n")
+                stream.write(f"  level_adc: {_yaml_trigger_level(waveform.level_adc)}\n")
+                if trigger is not None and trigger.level_mv is not None:
+                    stream.write(f"  level_mv: {_yaml_trigger_level(trigger.level_mv)}\n")
                 stream.write(f"  pretrigger_percent: {waveform.pretrigger_percent}\n")
             stream.write(f"samples_{units}:\n")
             for channel, codes in waveform.samples_by_channel.items():
